@@ -30,6 +30,33 @@
 
 namespace
 {
+	// ---- exceptions ---------------------------------------------------------------------
+	// Everything SaveGuard runs on the game's main thread (SKSE tasks, event sinks) goes
+	// through Guarded: an exception (e.g. std::bad_alloc when the game is out of memory)
+	// is logged and that one run is skipped instead of taking the whole game down.
+	template <class F>
+	void Guarded(const char* a_what, F&& a_func) noexcept
+	{
+		try {
+			a_func();
+		} catch (const std::bad_alloc&) {
+			try {
+				SKSE::log::error("{}: out of memory (std::bad_alloc) - skipped this run", a_what);
+			} catch (...) {
+			}
+		} catch (const std::exception& e) {
+			try {
+				SKSE::log::error("{}: exception '{}' - skipped this run", a_what, e.what());
+			} catch (...) {
+			}
+		} catch (...) {
+			try {
+				SKSE::log::error("{}: unknown exception - skipped this run", a_what);
+			} catch (...) {
+			}
+		}
+	}
+
 	// ---- SKSE build (found at runtime) ---------------------------------------------
 	constexpr std::string_view kStorageTypeName = ".?AVSKSEPersistentObjectStorage@@";
 	std::uintptr_t             g_skseBase       = 0;
@@ -340,6 +367,9 @@ namespace
 		}
 
 		sg::win::Lock(g_storage->lock);
+		if (g_storage->begin && g_storage->end > g_storage->begin) {
+			result.reserve(static_cast<std::size_t>(g_storage->end - g_storage->begin));
+		}
 		for (auto e = g_storage->begin; e && e < g_storage->end; ++e) {
 			if (!e->obj) {
 				continue;
@@ -655,12 +685,19 @@ namespace
 		}
 		RE::BSEventNotifyControl ProcessEvent(const SKSE::ModCallbackEvent* a_event, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override
 		{
+			Guarded("OStim event", [a_event] { Handle(a_event); });
+			return RE::BSEventNotifyControl::kContinue;
+		}
+
+	private:
+		static void Handle(const SKSE::ModCallbackEvent* a_event)
+		{
 			if (!a_event || a_event->eventName.empty()) {
-				return RE::BSEventNotifyControl::kContinue;
+				return;
 			}
 			const std::string_view name = a_event->eventName.c_str();
 			if (!name.starts_with("ostim_thread_")) {
-				return RE::BSEventNotifyControl::kContinue;
+				return;
 			}
 			const int  id  = static_cast<int>(a_event->numArg);
 			const auto now = Clock::now();
@@ -675,7 +712,6 @@ namespace
 			} else if (auto it = g_scenes.find(id); it != g_scenes.end()) {
 				it->second = now;  // scene / speed changes keep it alive
 			}
-			return RE::BSEventNotifyControl::kContinue;
 		}
 	};
 	std::int64_t      g_playMs         = 0;   // unpaused play time since the last save (timer)
@@ -1215,7 +1251,8 @@ namespace
 	using ProcessButtonFn = bool (*)(RE::MenuEventHandler*, RE::ButtonEvent*);
 	ProcessButtonFn g_quickSaveOriginal = nullptr;
 
-	bool QuickSaveProcessButton(RE::MenuEventHandler* a_this, RE::ButtonEvent* a_event)
+	// true: SaveGuard handled the key (the game's handler is skipped)
+	bool QuickSaveHandle(RE::ButtonEvent* a_event)
 	{
 		if (sg::g_guardQuicksave && !sg::WarningsOnly() && g_storage && a_event && a_event->IsDown()) {
 			auto events = RE::UserEvents::GetSingleton();
@@ -1252,7 +1289,14 @@ namespace
 				}
 			}
 		}
-		return g_quickSaveOriginal(a_this, a_event);
+		return false;
+	}
+
+	bool QuickSaveProcessButton(RE::MenuEventHandler* a_this, RE::ButtonEvent* a_event)
+	{
+		bool handled = false;
+		Guarded("quicksave key", [&] { handled = QuickSaveHandle(a_event); });
+		return handled ? true : g_quickSaveOriginal(a_this, a_event);
 	}
 
 	void InstallQuickSaveGuard()
@@ -1281,6 +1325,13 @@ namespace
 		}
 		RE::BSEventNotifyControl ProcessEvent(const E*, RE::BSTEventSource<E>*) override
 		{
+			Guarded("sleep/wait event", [] { Handle(); });
+			return RE::BSEventNotifyControl::kContinue;
+		}
+
+	private:
+		static void Handle()
+		{
 			constexpr bool start = std::is_same_v<E, RE::TESSleepStartEvent> || std::is_same_v<E, RE::TESWaitStartEvent>;
 			g_resting = start;
 			if (start) {
@@ -1288,7 +1339,6 @@ namespace
 			}
 			SKSE::log::info("[rest] {} {}", std::is_same_v<E, RE::TESSleepStartEvent> || std::is_same_v<E, RE::TESSleepStopEvent> ? "sleep" : "wait",
 				start ? "started - no saving until it ends" : "ended");
-			return RE::BSEventNotifyControl::kContinue;
 		}
 	};
 
@@ -1305,7 +1355,7 @@ namespace
 		{
 			if (sg::g_autoLevelUp) {
 				if (auto tasks = SKSE::GetTaskInterface()) {
-					tasks->AddTask([] { RequestSave(SaveKind::kAuto, sg::L("Stufenaufstieg", "level up", "升级")); });
+					tasks->AddTask([] { Guarded("level up save", [] { RequestSave(SaveKind::kAuto, sg::L("Stufenaufstieg", "level up", "升级")); }); });
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -1327,7 +1377,7 @@ namespace
 			}
 			const auto id = a_event->formID;
 			if (auto tasks = SKSE::GetTaskInterface()) {
-				tasks->AddTask([id] {
+				tasks->AddTask([id] { Guarded("quest save", [id] {
 					auto quest = RE::TESForm::LookupByID<RE::TESQuest>(id);
 					if (!quest || !quest->IsCompleted()) {
 						return;
@@ -1338,7 +1388,7 @@ namespace
 						return;
 					}
 					RequestSave(SaveKind::kAuto, sg::L("Quest abgeschlossen", "quest completed", "任务完成"));
-				});
+				}); });
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
@@ -1359,7 +1409,9 @@ namespace
 		const auto tick    = std::chrono::steady_clock::now();
 		auto       entries = ReadEntries();
 		std::vector<OpenObject> open;
+		open.reserve(entries.size());
 		std::unordered_map<std::uint64_t, SteadyTime> current;
+		current.reserve(entries.size());
 		for (auto& e : entries) {
 			const auto key   = (static_cast<std::uint64_t>(e.handle) << 32) | e.stackId;
 			const auto it    = g_firstSeen.find(key);
@@ -1424,7 +1476,7 @@ namespace
 			for (;;) {
 				std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp(sg::g_pollMs.load(), 100, 2000)));
 				if (auto tasks = SKSE::GetTaskInterface()) {
-					tasks->AddTask(Poll);
+					tasks->AddTask([] { Guarded("watch", Poll); });
 				}
 			}
 		}).detach();
@@ -1444,17 +1496,17 @@ namespace
 			RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
 		{
 			if (a_event && a_event->opening && a_event->menuName == RE::JournalMenu::MENU_NAME) {
-				CheckAndNotify("journal menu", true);
+				Guarded("journal menu", [] { CheckAndNotify("journal menu", true); });
 			}
 			if (a_event && !a_event->opening && a_event->menuName == RE::LoadingMenu::MENU_NAME) {
 				if (auto tasks = SKSE::GetTaskInterface()) {
-					tasks->AddTask(OnLoadingScreenClosed);
+					tasks->AddTask([] { Guarded("loading screen closed", OnLoadingScreenClosed); });
 				}
 			}
 			if (a_event && a_event->menuName == RE::SleepWaitMenu::MENU_NAME) {
 				const bool opening = a_event->opening;
 				if (auto tasks = SKSE::GetTaskInterface()) {
-					tasks->AddTask([opening] { OnSleepWaitMenu(opening); });
+					tasks->AddTask([opening] { Guarded("sleep/wait menu", [opening] { OnSleepWaitMenu(opening); }); });
 				}
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -1662,7 +1714,7 @@ namespace sg
 	void RequestCheck()
 	{
 		if (auto tasks = SKSE::GetTaskInterface()) {
-			tasks->AddTask([] { CheckAndNotify("menu page", false); });
+			tasks->AddTask([] { Guarded("menu page", [] { CheckAndNotify("menu page", false); }); });
 		}
 	}
 }
@@ -1732,12 +1784,12 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 			break;
 		case SKSE::MessagingInterface::kSaveGame:
 			// on the saving thread, right before the save is written
-			DefuseForSave();
+			Guarded("before saving", DefuseForSave);
 			break;
 		case SKSE::MessagingInterface::kPostLoadGame:
 			g_inGame             = true;
 			g_ignoreLoadingUntil = Clock::now() + 5s;
-			CheckAndNotify("after load", false);
+			Guarded("after load", [] { CheckAndNotify("after load", false); });
 			break;
 		default:
 			break;
