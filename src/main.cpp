@@ -1178,6 +1178,39 @@ namespace
 		TryPendingSave();
 	}
 
+	// Newest save of the current character (any kind), without extension; empty if none.
+	// With "regular saves" F5 writes Save<N> instead of Quicksave0, but the game's F9 only loads the
+	// character's last quicksave - so SaveGuard's F9 loads the newest save of this character instead.
+	std::string NewestCharacterSave()
+	{
+		auto manager = RE::BGSSaveLoadManager::GetSingleton();
+		if (!manager) {
+			return {};
+		}
+		char idPart[32];
+		std::snprintf(idPart, sizeof(idPart), "_%08X_%X_", static_cast<unsigned>(manager->currentCharacterID),
+			static_cast<unsigned>(manager->currentCharacterModded));
+		std::error_code                 ec;
+		std::filesystem::path           newest;
+		std::filesystem::file_time_type newestTime{};
+		for (const auto& f : std::filesystem::directory_iterator(SaveDirectory(), ec)) {
+			if (!f.is_regular_file(ec) || f.path().extension() != ".ess") {
+				continue;
+			}
+			const auto name = f.path().stem().string();
+			const auto first = name.find('_');
+			if (first == std::string::npos || name.compare(first, std::strlen(idPart), idPart) != 0) {
+				continue;  // another character
+			}
+			const auto time = f.last_write_time(ec);
+			if (!ec && (newest.empty() || time > newestTime)) {
+				newest     = f.path();
+				newestTime = time;
+			}
+		}
+		return newest.empty() ? std::string{} : newest.stem().string();
+	}
+
 	// ---- quicksave guard: hook QuickSaveLoadHandler::ProcessButton (vtable slot 5) ----
 	using ProcessButtonFn = bool (*)(RE::MenuEventHandler*, RE::ButtonEvent*);
 	ProcessButtonFn g_quickSaveOriginal = nullptr;
@@ -1206,6 +1239,17 @@ namespace
 				}
 				SKSE::log::info("[quicksave] safe - saving right away");
 				RE::SendHUDMessage::ShowHUDMessage(sg::L("SaveGuard: sicher - schnellgespeichert", "SaveGuard: safe - quicksaved", "SaveGuard：安全 —— 已快速存档"));
+			}
+			if (sg::g_regularSaves && events && a_event->QUserEvent() == events->quickload) {
+				// setting "regular saves": there is no current Quicksave0, so F9 loads the newest save of this character
+				const auto name = NewestCharacterSave();
+				if (name.empty()) {
+					SKSE::log::info("[quickload] regular saves: no save of this character found - game's quickload");
+				} else if (auto manager = RE::BGSSaveLoadManager::GetSingleton()) {
+					SKSE::log::info("[quickload] regular saves: loading newest save {}", name);
+					manager->Load(name.c_str(), true);
+					return true;  // handled, the game's quickload would load the old Quicksave0
+				}
 			}
 		}
 		return g_quickSaveOriginal(a_this, a_event);

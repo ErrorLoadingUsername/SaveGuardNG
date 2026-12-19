@@ -1,6 +1,6 @@
 {
   "name": "saveguard",
-  "version-string": "1.2.5",
+  "version-string": "1.2.5.1",
   "dependencies": [
     "spdlog",
     "fmt",
